@@ -74,7 +74,7 @@ def native_transport(monkeypatch):
     )
 
     @asynccontextmanager
-    async def open_agy_call(workspace, *, persona, voice, duplex, mcp_config):
+    async def open_agy_call(workspace, *, persona, voice, duplex, mcp_config, passage=None):
         call = FakeCall(dict(
             workspace=workspace, persona=persona, voice=voice, duplex=duplex, mcp_config=mcp_config,
         ))

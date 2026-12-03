@@ -334,7 +334,7 @@ class Session:
     ) -> None:
         async with open_agy_call(
             self._config.agy_voice_workspace, persona=prompt, voice=voice,
-            duplex=False, mcp_config=None,
+            duplex=False, mcp_config=None, passage=text,
         ) as call:
             try:
                 if state.stopping or generation != state.generation:
