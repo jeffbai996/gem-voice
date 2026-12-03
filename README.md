@@ -143,3 +143,26 @@ pytest -m slow             # live network tests
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## Antigravity voice transport trial
+
+The trial runs a signed-in interactive Antigravity CLI in a private terminal
+with a private PulseAudio server. Each call gets its own virtual microphone
+and speaker. The probe feeds a synthetic utterance through Discord Opus,
+saves audio from the agent's speaker as a WAV, and closes its child processes.
+The CLI needs a trusted test workspace and an account with Live voice access.
+
+On Linux, install the project dependencies in the project virtual environment.
+The transport uses the `agy`, `tmux`, `pulseaudio`, `pactl`, `pacat`, and `parec`
+commands. Supply a short synthetic 48 kHz mono signed 16-bit little-endian
+PCM file with a question whose answer can be recognized in the reply.
+
+```sh
+PYTHONPATH=src venv/bin/python scripts/probe_agy_voice.py \
+  --workspace /path/to/trusted/test-workspace \
+  --speech question.s16le --reply response.wav
+```
+
+`tests/test_agy_audio.py` exercises both directions using distinct test tones
+and checks device cleanup after disconnection. A successful provider check
+also requires hearing the expected spoken answer in the captured WAV.
