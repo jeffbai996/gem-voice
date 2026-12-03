@@ -26,7 +26,10 @@ async def probe(workspace: Path, speech: bytes, destination: Path) -> None:
             frames = bytearray()
             voiced = quiet = 0
             while True:
-                frame = decoder.decode(await audio.receive_opus())
+                try:
+                    frame = decoder.decode(await asyncio.wait_for(audio.receive_opus(), 1.2 if voiced >= 4 else None))
+                except TimeoutError:
+                    return bytes(frames)
                 loud = np.max(np.abs(np.frombuffer(frame, dtype="<i2").astype(int))) > 200
                 if loud:
                     voiced += 1

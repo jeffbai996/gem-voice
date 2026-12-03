@@ -18,8 +18,8 @@ log = logging.getLogger(__name__)
 def _default_socket_path() -> str:
     xdg = os.getenv("XDG_RUNTIME_DIR")
     if xdg:
-        return os.path.join(xdg, "gem-voice.sock")
-    return "/tmp/gem-voice.sock"
+        return os.path.join(xdg, "gem-voice-agy.sock")
+    return "/tmp/gem-voice-agy.sock"
 
 
 async def _run() -> int:
@@ -36,9 +36,6 @@ async def _run() -> int:
     socket_path = cfg.ipc_socket_path or _default_socket_path()
     server = IpcServer(socket_path=socket_path, session_manager=session_mgr)
 
-    await server.start()
-    log.info("daemon_ready", extra={"socket": socket_path})
-
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
 
@@ -49,11 +46,14 @@ async def _run() -> int:
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, _signal_handler, sig)
 
-    await stop_event.wait()
-    log.info("daemon_stopping")
-    # Cancel and settle an accepted join before final provider cleanup.
-    await server.stop()
-    await session_mgr.stop()
+    try:
+        await server.start()
+        log.info("daemon_ready", extra={"socket": socket_path})
+        await stop_event.wait()
+    finally:
+        log.info("daemon_stopping")
+        await server.stop()
+        await session_mgr.stop()
     log.info("daemon_stopped")
     return 0
 

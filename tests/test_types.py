@@ -1,79 +1,28 @@
-"""Tests for the shared types module."""
+"""Shared protocol values."""
 import pytest
 
-from gem_voice.types import (
-    Config,
-    Persona,
-    ModelConfig,
-    SessionEvent,
-    SessionEventType,
-    SessionStatus,
-)
-
-
-def test_config_required_fields_only():
-    c = Config(
-        gemini_api_key="key123",
-        discord_owner_user_id="user456",
-    )
-    assert c.gemini_api_key == "key123"
-    assert c.discord_owner_user_id == "user456"
-    assert c.gemini_model == "gemini-3.8-live"
-    assert c.gemini_voice == "Aoede"
-    assert c.gemini_language == "en-US"
-    assert c.log_level == "INFO"
-    assert c.ipc_socket_path is None
-    assert c.memory_store_url is None
-    assert c.memory_store_timeout_s == 2.0
+from gem_voice.types import ModelConfig, Persona, SessionEvent, SessionEventType
 
 
 def test_persona_with_optional_memory_query():
-    p = Persona(name="TestBot", system_prompt="You are a test bot.")
-    assert p.name == "TestBot"
-    assert p.system_prompt == "You are a test bot."
-    assert p.memory_query is None
-
-    p2 = Persona(name="X", system_prompt="Y", memory_query="recent context")
-    assert p2.memory_query == "recent context"
+    assert Persona("P", "Prompt", "memory query").memory_query == "memory query"
 
 
 def test_model_config_defaults():
-    m = ModelConfig()
-    assert m.model is None
-    assert m.voice == "Aoede"
-    assert m.language == "en-US"
+    assert ModelConfig().voice is None
+    assert ModelConfig().interrupt is True
 
 
-def test_session_event_types_are_distinct():
-    assert SessionEventType.USER_SPEECH_START != SessionEventType.USER_SPEECH_END
-    assert SessionEventType.MODEL_SPEECH_START != SessionEventType.MODEL_SPEECH_END
-    assert SessionEventType.SESSION_ENDED != SessionEventType.ERROR
+@pytest.mark.parametrize("kwargs", [{"voice": " "}, {"interrupt": 1}, {"voice": 42}])
+def test_model_config_rejects_invalid_values(kwargs):
+    with pytest.raises(ValueError):
+        ModelConfig(**kwargs)
 
 
-def test_session_event_serialization():
-    e = SessionEvent(type=SessionEventType.USER_SPEECH_END, data={"transcript": "hello"})
-    d = e.to_dict()
-    assert d == {"event": "user_speech_end", "transcript": "hello"}
+def test_audio_out_event_transmits_session_but_omits_internal_generation():
+    event = SessionEvent(SessionEventType.AUDIO_OUT, {"b64": "abcd"}, session_id="s", generation=1)
+    assert event.to_dict() == {"event": "audio_out", "b64": "abcd", "session_id": "s"}
 
 
-def test_session_event_no_data():
-    e = SessionEvent(type=SessionEventType.MODEL_SPEECH_START)
-    d = e.to_dict()
-    assert d == {"event": "model_speech_start"}
-
-
-def test_session_status_idle():
-    s = SessionStatus(
-        active_session=None,
-        uptime_s=10,
-        gemini_connected=False,
-    )
-    assert s.active_session is None
-    assert s.uptime_s == 10
-
-
-def test_audio_out_event_type():
-    """Verify the new AUDIO_OUT event type for streaming model audio to parent."""
-    e = SessionEvent(type=SessionEventType.AUDIO_OUT, data={"b64": "AAAA"})
-    d = e.to_dict()
-    assert d == {"event": "audio_out", "b64": "AAAA"}
+def test_audio_flush_event_has_no_data():
+    assert SessionEvent(SessionEventType.AUDIO_FLUSH).to_dict() == {"event": "audio_flush"}

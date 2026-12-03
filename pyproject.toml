@@ -5,13 +5,13 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "gem-voice"
 version = "0.1.0"
-description = "Token-agnostic Discord voice subprocess"
+description = "Discord Opus transport for interactive Antigravity voice"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.12"
 dependencies = [
     "discord.py>=2.7",
-    "google-genai>=2.25",
+    "aiohttp>=3.9",
     "httpx>=0.28",
     "python-dotenv>=1.0",
     "numpy>=2.0",
@@ -26,3 +26,6 @@ dev = [
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+gem_voice = ["assets/*.wav"]

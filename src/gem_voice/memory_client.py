@@ -3,12 +3,11 @@
 The store is a black box that exposes GET ?q=<query> returning JSON
 {"snippets": ["...", "..."]}. If the URL is unset, all fetches no-op.
 
-Failure mode: any error (network, parse, status) returns []. We don't want
-the model to wait on the memory store, and starting a session with no
-context is always a valid fallback.
+Network, parse and status errors return an empty list of snippets.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from urllib.parse import quote
 
@@ -29,9 +28,10 @@ async def fetch_context(
 
     url = f"{base_url}?q={quote(query)}&top_k={top_k}"
     try:
-        async with httpx.AsyncClient(timeout=timeout_s) as client:
-            resp = await client.get(url)
-    except (httpx.TimeoutException, httpx.HTTPError) as e:
+        async with asyncio.timeout(timeout_s):
+            async with httpx.AsyncClient(timeout=timeout_s) as client:
+                resp = await client.get(url)
+    except (TimeoutError, httpx.HTTPError, httpx.InvalidURL) as e:
         log.warning("memory_store_request_failed", extra={"error": str(e)})
         return []
 
@@ -41,10 +41,8 @@ async def fetch_context(
 
     try:
         data = resp.json()
-        snippets = data.get("snippets")
-        if not isinstance(snippets, list):
-            return []
-        return [str(s) for s in snippets[:top_k]]
-    except (ValueError, KeyError, TypeError) as e:
+    except (ValueError, RecursionError) as e:
         log.warning("memory_store_parse_failed", extra={"error": str(e)})
         return []
+    snippets = data.get("snippets") if isinstance(data, dict) else None
+    return [str(s) for s in snippets[:top_k]] if isinstance(snippets, list) else []

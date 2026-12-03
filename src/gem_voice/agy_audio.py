@@ -2,9 +2,12 @@
 
 import asyncio
 from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 import os
+import time
+
+import numpy as np
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -18,16 +21,50 @@ class AgyAudio:
     audio_env: dict[str, str]
     _member: asyncio.StreamWriter
     _agent: asyncio.StreamReader
+    _frames: asyncio.Queue[bytes | None] = field(default_factory=lambda: asyncio.Queue(25))
+    _ended: str = ""
+    last_voice_at: float = 0.0
     _encoder: OpusEncoder = field(default_factory=OpusEncoder)
     _decoder: OpusDecoder = field(default_factory=OpusDecoder)
 
     async def send_opus(self, packet: bytes) -> None:
+        if self._ended:
+            raise RuntimeError(self._ended)
         self._member.write(self._decoder.decode(packet))
         await self._member.drain()
 
     async def receive_opus(self) -> bytes:
-        pcm = await self._agent.readexactly(2 * OpusEncoder.SAMPLES_PER_FRAME)
-        return self._encoder.encode(pcm)
+        if self._ended:
+            raise RuntimeError(self._ended)
+        frame = await self._frames.get()
+        if frame is None:
+            raise RuntimeError(self._ended)
+        return self._encoder.encode(frame)
+
+    def end(self, reason: str) -> None:
+        self._ended = reason
+        if self._frames.full():
+            self._frames.get_nowait()
+        self._frames.put_nowait(None)
+
+    async def capture(self) -> None:
+        tail = 0
+        try:
+            while True:
+                frame = await self._agent.readexactly(2 * OpusEncoder.SAMPLES_PER_FRAME)
+                samples = np.frombuffer(frame, dtype="<i2")
+                if samples.max() > 32 or samples.min() < -32:
+                    self.last_voice_at = time.monotonic()
+                    tail = 12
+                elif tail:
+                    tail -= 1
+                else:
+                    continue
+                if self._frames.full():
+                    self._frames.get_nowait()
+                self._frames.put_nowait(frame)
+        except (asyncio.IncompleteReadError, OSError):
+            self.end("The private voice speaker disconnected.")
 
 
 async def _stop(child: asyncio.subprocess.Process) -> None:
@@ -112,4 +149,11 @@ async def open_agy_audio() -> AsyncIterator[AgyAudio]:
         )
         stack.push_async_callback(_stop, agent)
         assert member.stdin is not None and agent.stdout is not None
-        yield AgyAudio(overrides, member.stdin, agent.stdout)
+        audio = AgyAudio(overrides, member.stdin, agent.stdout)
+        capture = asyncio.create_task(audio.capture())
+        try:
+            yield audio
+        finally:
+            capture.cancel()
+            with suppress(asyncio.CancelledError):
+                await capture

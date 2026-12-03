@@ -1,5 +1,5 @@
 [Unit]
-Description=gem-voice — Discord voice subprocess
+Description=Discord voice bridge for Antigravity
 After=network-online.target
 Wants=network-online.target
 
@@ -7,14 +7,17 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=%h/repos/gem-voice
 ExecStart=%h/repos/gem-voice/venv/bin/python -m gem_voice
-EnvironmentFile=%h/repos/gem-voice/.env
+Environment=AGY_VOICE_HOME=%h/.local/share/gem-voice/profile
+Environment=AGY_VOICE_WORKSPACE=%h/.local/share/gem-voice/profile/workspace
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=-%h/.config/gem-voice/service.env
 Environment=PYTHONUNBUFFERED=1
+UMask=0077
 Restart=on-failure
 RestartSec=5s
-
-# Resource limits — keep this from drowning the host
-MemoryMax=1G
-CPUQuota=50%
+MemoryHigh=1G
+MemoryMax=2G
+CPUQuota=100%
 
 [Install]
 WantedBy=default.target
