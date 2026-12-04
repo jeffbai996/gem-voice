@@ -41,6 +41,10 @@ class AgyAudio:
             raise RuntimeError(self._ended)
         return self._encoder.encode(frame)
 
+    def clear_frames(self) -> None:
+        while not self._frames.empty():
+            self._frames.get_nowait()
+
     def end(self, reason: str) -> None:
         self._ended = reason
         if self._frames.full():

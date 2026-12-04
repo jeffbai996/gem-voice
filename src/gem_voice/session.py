@@ -306,49 +306,124 @@ class Session:
                     future.cancel()
 
     async def _run_speak(self, state: _ActiveSession, prompt: str, voice: str | None) -> None:
-        while True:
-            await state.say_ready.wait()
-            state.say_ready.clear()
-            text = state.say_text
-            state.say_text = None
-            if text is None:
-                continue
+        warm_stack: AsyncExitStack | None = None
+        warm_call: _NativeCall | None = None
+        warm_task: asyncio.Task[tuple[AsyncExitStack, _NativeCall] | None] | None = None
 
-            state.say_generation = state.generation
-            task = asyncio.create_task(self._speak(state, prompt, voice, text, state.say_generation))
-            state.say_task = task
-            state.say_closing = False
+        async def open_warm(*, swallow_error: bool) -> tuple[AsyncExitStack, _NativeCall] | None:
+            stack = AsyncExitStack()
             try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                if asyncio.current_task().cancelling():
-                    if not state.say_closing and not task.done() and not task.cancelling():
-                        task.cancel()
-                    await asyncio.gather(task, return_exceptions=True)
-                    raise
-            finally:
-                state.say_task = None
+                call = await stack.enter_async_context(open_agy_call(
+                    self._config.agy_voice_workspace, persona=prompt, voice=voice,
+                    duplex=False, mcp_config=None, speak=True,
+                ))
+                return stack, call
+            except BaseException as exc:
+                await stack.aclose()
+                if isinstance(exc, Exception) and swallow_error:
+                    log.warning("voice_speak_prewarm_failed", extra={"error": str(exc), "session_id": state.id})
+                    return None
+                raise
 
-    async def _speak(
-        self, state: _ActiveSession, prompt: str, voice: str | None, text: str, generation: int,
-    ) -> None:
-        async with open_agy_call(
-            self._config.agy_voice_workspace, persona=prompt, voice=voice,
-            duplex=False, mcp_config=None, passage=text,
-        ) as call:
+        async def close_warm() -> None:
+            nonlocal warm_stack, warm_call, warm_task
+            task, warm_task = warm_task, None
+            if task is not None:
+                if not task.done():
+                    task.cancel()
+                try:
+                    opened = await task
+                except BaseException:
+                    opened = None
+                if opened is not None:
+                    stack, _ = opened
+                    await stack.aclose()
+            stack, warm_stack, warm_call = warm_stack, None, None
+            if stack is not None:
+                await stack.aclose()
+
+        def ensure_prewarm() -> None:
+            nonlocal warm_task
+            if warm_call is None and warm_task is None and not state.stopping:
+                warm_task = asyncio.create_task(open_warm(swallow_error=True))
+
+        async def acquire_warm() -> _NativeCall:
+            nonlocal warm_stack, warm_call, warm_task
+            if warm_call is not None:
+                return warm_call
+            if warm_task is not None:
+                task = warm_task
+                try:
+                    opened = await task
+                finally:
+                    if warm_task is task:
+                        warm_task = None
+                if opened is not None:
+                    warm_stack, warm_call = opened
+                    return warm_call
+            opened = await open_warm(swallow_error=False)
+            assert opened is not None
+            warm_stack, warm_call = opened
+            return warm_call
+
+        async def speak_once(text: str, generation: int) -> None:
+            dispose = False
+            read_finished = False
             try:
+                call = await acquire_warm()
                 if state.stopping or generation != state.generation:
+                    dispose = True
                     return
                 state.connected = True
                 async with asyncio.TaskGroup() as tasks:
                     receiver = tasks.create_task(self._receive_opus(state, call, generation))
                     try:
                         await call.read_aloud(text)
+                        read_finished = True
+                        state.say_closing = True
                     finally:
                         receiver.cancel()
+                if getattr(call, "needs_recycle", False):
+                    dispose = True
+            except BaseException:
+                if not read_finished:
+                    dispose = True
+                raise
             finally:
                 state.say_closing = True
                 state.connected = False
+                if dispose:
+                    await close_warm()
+
+        try:
+            while True:
+                if state.say_text is None:
+                    ensure_prewarm()
+                    await state.say_ready.wait()
+                state.say_ready.clear()
+                text = state.say_text
+                state.say_text = None
+                if text is None:
+                    continue
+
+                state.say_generation = state.generation
+                task = asyncio.create_task(speak_once(text, state.say_generation))
+                state.say_task = task
+                state.say_closing = False
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    if asyncio.current_task().cancelling():
+                        if not state.say_closing and not task.done() and not task.cancelling():
+                            task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+                        raise
+                finally:
+                    state.say_task = None
+        finally:
+            state.call_closing = True
+            state.connected = False
+            await close_warm()
 
     async def _dispatch_tool(self, state: _ActiveSession, name: str, args: dict) -> dict:
         if self._active is not state or state.stopping or not state.connected:

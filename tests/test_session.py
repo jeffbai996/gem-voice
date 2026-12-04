@@ -71,15 +71,15 @@ async def test_join_failure_rolls_back_both_contexts(config, native_transport):
 async def test_speak_cancels_generation_and_coalesces_replacements(config, native_transport):
     session = Session(config)
     await session.start(PERSONA, ModelConfig(voice="Arlo", interrupt=False), "alice", mode="speak")
-    assert not native_transport.calls
+    first = await asyncio.wait_for(native_transport.entering.get(), 1)
+    assert first.options["speak"] is True
+    assert first.options["duplex"] is False
+    assert first.options["mcp_config"] is None
+    assert first.options["voice"] == "Arlo"
+    assert "LIVE VOICE CALL" not in first.options["persona"]
     try:
         await session.say(" first reply ")
-        first = await asyncio.wait_for(native_transport.entering.get(), 1)
         assert await asyncio.wait_for(first.spoken.get(), 1) == " first reply "
-        assert first.options["duplex"] is False
-        assert first.options["mcp_config"] is None
-        assert first.options["voice"] == "Arlo"
-        assert "LIVE VOICE CALL" not in first.options["persona"]
         session.push_opus(b"not for speak")
         assert first.inbound.empty()
 
@@ -116,8 +116,8 @@ async def test_speak_cancels_generation_and_coalesces_replacements(config, nativ
 async def test_overlapping_stop_waits_for_the_same_speak_cleanup(config, native_transport):
     session = Session(config)
     await session.start(PERSONA, ModelConfig(), "alice", mode="speak")
-    await session.say("hello")
     call = await asyncio.wait_for(native_transport.entering.get(), 1)
+    await session.say("hello")
     await asyncio.wait_for(call.spoken.get(), 1)
     call.hold_close = asyncio.Event()
     assert await session.cancel_say()
@@ -253,17 +253,47 @@ async def test_opus_backpressure_and_drain(config, native_transport):
     assert call.closed.is_set()
 
 
-async def test_finished_read_aloud_releases_cli_for_next_reply(config, native_transport):
+async def test_finished_read_aloud_reuses_warm_cli_and_recycles_at_limit(config, native_transport):
     session = Session(config)
     await session.start(PERSONA, ModelConfig(), "caller", mode="speak")
     try:
+        warm = await asyncio.wait_for(native_transport.entering.get(), 1)
+        warm.speech_done.set()
         await session.say("first")
-        first = await asyncio.wait_for(native_transport.entering.get(), 1)
-        assert await asyncio.wait_for(first.spoken.get(), 1) == "first"
-        first.speech_done.set()
-        await asyncio.wait_for(first.closed.wait(), 1)
+        assert await asyncio.wait_for(warm.spoken.get(), 1) == "first"
+        await asyncio.sleep(0)
+        assert not warm.closed.is_set()
+
+        # Mark the turn limit reached during the second utterance so it recycles after finishing.
+        warm.speech_done.clear()
         await session.say("second")
-        second = await asyncio.wait_for(native_transport.entering.get(), 1)
-        assert await asyncio.wait_for(second.spoken.get(), 1) == "second"
+        assert await asyncio.wait_for(warm.spoken.get(), 1) == "second"
+        assert len(native_transport.calls) == 1
+        warm.needs_recycle = True
+        warm.speech_done.set()
+
+        await asyncio.wait_for(warm.closed.wait(), 1)
+        fresh = await asyncio.wait_for(native_transport.entering.get(), 1)
+        fresh.speech_done.set()
+        await session.say("third")
+        assert await asyncio.wait_for(fresh.spoken.get(), 1) == "third"
+        assert len(native_transport.calls) == 2
     finally:
         await session.stop()
+    assert all(call.closed.is_set() for call in native_transport.calls)
+
+
+async def test_speak_recovers_when_background_prewarm_fails(config, native_transport):
+    native_transport.open_errors = [RuntimeError("transient warm failure"), None]
+    session = Session(config)
+    await session.start(PERSONA, ModelConfig(), "caller", mode="speak")
+    try:
+        failed = await asyncio.wait_for(native_transport.entering.get(), 1)
+        await asyncio.wait_for(failed.closed.wait(), 1)
+        assert session.status().active_session is not None
+        await session.say("hello after retry")
+        fresh = await asyncio.wait_for(native_transport.entering.get(), 1)
+        assert await asyncio.wait_for(fresh.spoken.get(), 1) == "hello after retry"
+    finally:
+        await session.stop()
+    assert fresh.closed.is_set()

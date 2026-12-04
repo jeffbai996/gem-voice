@@ -49,6 +49,7 @@ def native_transport(monkeypatch):
             self.hold_close = None
             self.read_cancelled = False
             self.speech_done = asyncio.Event()
+            self.needs_recycle = False
 
         async def send_opus(self, packet):
             self.inbound.put_nowait(packet)
@@ -70,19 +71,25 @@ def native_transport(monkeypatch):
 
     transport = SimpleNamespace(
         calls=[], entering=asyncio.Queue(), allow_open=None, open_error=None,
-        tool_servers=[], mcp_config={"test_tools": {}},
+        open_errors=[], tool_servers=[], mcp_config={"test_tools": {}},
     )
 
     @asynccontextmanager
-    async def open_agy_call(workspace, *, persona, voice, duplex, mcp_config, passage=None):
+    async def open_agy_call(workspace, *, persona, voice, duplex, mcp_config, passage=None, speak=False,
+                            model=None, effort=None):
         call = FakeCall(dict(
             workspace=workspace, persona=persona, voice=voice, duplex=duplex, mcp_config=mcp_config,
+            passage=passage, speak=speak, model=model, effort=effort,
         ))
         transport.calls.append(call)
         transport.entering.put_nowait(call)
         try:
             if transport.allow_open is not None:
                 await transport.allow_open.wait()
+            if transport.open_errors:
+                err = transport.open_errors.pop(0)
+                if err is not None:
+                    raise err
             if transport.open_error is not None:
                 raise transport.open_error
             yield call

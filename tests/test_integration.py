@@ -40,9 +40,9 @@ async def test_speak_cancel_flush_and_reopen_over_ipc(daemon, native_transport):
     async with connect(server.socket_path) as (reader, writer):
         joined = await request(reader, writer, "join", **join_payload("speak"))
         assert joined["ok"]
+        first = await asyncio.wait_for(native_transport.entering.get(), 1)
         assert not (await request(reader, writer, "cancel_say"))["cancelled"]
         assert (await request(reader, writer, "say", text="first"))["ok"]
-        first = await asyncio.wait_for(native_transport.entering.get(), 1)
         assert await asyncio.wait_for(first.spoken.get(), 1) == "first"
         first.outbound.put_nowait(b"audio")
         assert (await receive(reader))["event"] == "audio_out"
@@ -54,11 +54,10 @@ async def test_speak_cancel_flush_and_reopen_over_ipc(daemon, native_transport):
         assert {"id": "cancel", "ok": True, "cancelled": True} in messages
         assert {"event": "audio_flush", "session_id": joined["session_id"]} in messages
         await asyncio.wait_for(first.closed.wait(), 1)
-        assert len(native_transport.calls) == 1
         assert (await request(reader, writer, "status"))["active_session"] == joined["session_id"]
 
-        assert (await request(reader, writer, "say", text="second"))["ok"]
         second = await asyncio.wait_for(native_transport.entering.get(), 1)
+        assert (await request(reader, writer, "say", text="second"))["ok"]
         assert await asyncio.wait_for(second.spoken.get(), 1) == "second"
         assert second.options["mcp_config"] is None
     await asyncio.wait_for(second.closed.wait(), 1)
