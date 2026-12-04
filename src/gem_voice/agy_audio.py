@@ -141,7 +141,7 @@ async def open_agy_audio() -> AsyncIterator[AgyAudio]:
                 await asyncio.sleep(0.05)
 
         pcm = ["--raw", "--rate=48000", "--channels=1", "--format=s16le",
-               "--latency-msec=40", "--process-time-msec=20"]
+               "--latency-msec=20", "--process-time-msec=10"]
         member = await asyncio.create_subprocess_exec(
             "pacat", "--playback", "--device=member", *pcm,
             env=env, stdin=asyncio.subprocess.PIPE,

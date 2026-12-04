@@ -116,13 +116,170 @@ def test_current_live_section_slices_after_latest_voice_start():
 
 
 def test_speak_cli_args_pin_fast_model_while_call_keeps_default(tmp_path):
-    from gem_voice.agy_call import SPEAK_EFFORT, SPEAK_MODEL, _cli_args
+    from gem_voice.agy_call import SPEAK_EFFORT, SPEAK_MODE, SPEAK_MODEL, _cli_args
     call_args = _cli_args(tmp_path, {"permissions": {}}, model=None, effort=None)
+    assert call_args[call_args.index("--mode") + 1] == "plan"
     assert "--model" not in call_args
     assert "--effort" not in call_args
-    speak_args = _cli_args(tmp_path, {"permissions": {}}, model=SPEAK_MODEL, effort=SPEAK_EFFORT)
+    speak_args = _cli_args(
+        tmp_path, {"permissions": {}}, mode=SPEAK_MODE, model=SPEAK_MODEL, effort=SPEAK_EFFORT,
+    )
+    assert speak_args[speak_args.index("--mode") + 1] == "accept-edits"
     assert speak_args[speak_args.index("--model") + 1] == SPEAK_MODEL
     assert speak_args[speak_args.index("--effort") + 1] == SPEAK_EFFORT
+
+
+def test_written_after_line_reads_only_new_completed_reply(tmp_path):
+    import json
+    from gem_voice.agy_call import _written_after_line
+    path = tmp_path / "transcript.jsonl"
+    rows = [
+        {"type": "USER_INPUT", "content": "READ_VERBATIM: \"First.\""},
+        {"type": "PLANNER_RESPONSE", "content": "First.", "status": "DONE"},
+        {"type": "USER_INPUT", "content": "READ_VERBATIM: \"Second.\""},
+        {"type": "PLANNER_RESPONSE", "content": "Partial", "status": "RUNNING"},
+        {"type": "PLANNER_RESPONSE", "content": "Second.", "status": "DONE"},
+    ]
+    path.write_text("\n".join(json.dumps(row) for row in rows) + '\n{"partial":')
+    assert _written_after_line(path, 0) == "First."
+    assert _written_after_line(path, 2) == "Second."
+    assert _written_after_line(path, 5) is None
+
+
+@pytest.mark.asyncio
+async def test_warm_speak_overlaps_live_and_skips_cue_when_auto_spoken(tmp_path, monkeypatch):
+    import json
+    import time
+    from types import SimpleNamespace
+    from gem_voice.agy_call import NativeCall
+
+    monkeypatch.setattr("gem_voice.agy_call._SEND_SETTLE_S", 0.0)
+    monkeypatch.setattr("gem_voice.agy_call._LIVE_POLL_S", 0.01)
+    monkeypatch.setattr("gem_voice.agy_call._SPEAK_SILENCE_S", 0.01)
+    monkeypatch.setattr("gem_voice.agy_call._OVERLAP_DELAY_S", 0.0)
+
+    trace = tmp_path / "transcript.jsonl"
+    trace.write_text(json.dumps({"type": "PLANNER_RESPONSE", "content": "READY_0000", "status": "DONE"}) + "\n")
+
+    sent_audio = []
+    audio = SimpleNamespace(
+        last_voice_at=0.0,
+        clear_frames=lambda: None,
+        send_opus=None,
+        receive_opus=None,
+    )
+
+    async def send_opus(pkt: bytes) -> None:
+        sent_audio.append(pkt)
+
+    audio.send_opus = send_opus
+    events = []
+    live_active = False
+
+    async def tmux(*args, ignore_failure=False, data=None):
+        nonlocal live_active
+        if args[0] == "load-buffer":
+            text = data.decode()
+            events.append(text)
+            if text.startswith("READ_VERBATIM:"):
+                with trace.open("a") as f:
+                    f.write(json.dumps({"type": "PLANNER_RESPONSE", "content": "Hello world.", "status": "DONE"}) + "\n")
+            elif text == "/voice stop":
+                live_active = False
+            return ""
+        if args[:4] == ("send-keys", "-t", "voice", "-l") and args[4] == "/voice live":
+            events.append("/voice live")
+            live_active = True
+            audio.last_voice_at = time.monotonic() + 0.005
+            return ""
+        if args[0] == "capture-pane":
+            return "● Live 00:02 · listening\n> " if live_active else "Stopped voice chat\n> "
+        return ""
+
+    call = NativeCall(audio, tmux, None, speak=True, trace=trace)
+    async with asyncio.timeout(2):
+        await call.read_aloud("Hello world.")
+    assert events == ['READ_VERBATIM: "Hello world."', "/voice live", "/voice stop"]
+    assert sent_audio == []
+    assert call._turns == 1
+
+
+@pytest.mark.asyncio
+async def test_warm_speak_plays_fallback_cue_if_live_does_not_auto_speak(tmp_path, monkeypatch):
+    import json
+    import time
+    from types import SimpleNamespace
+    from gem_voice.agy_call import NativeCall
+
+    monkeypatch.setattr("gem_voice.agy_call._SEND_SETTLE_S", 0.0)
+    monkeypatch.setattr("gem_voice.agy_call._LIVE_POLL_S", 0.01)
+    monkeypatch.setattr("gem_voice.agy_call._SPEAK_SILENCE_S", 0.01)
+    monkeypatch.setattr("gem_voice.agy_call._OVERLAP_DELAY_S", 0.0)
+    monkeypatch.setattr("gem_voice.agy_call._AUTO_SPEAK_GRACE_S", 0.02)
+    monkeypatch.setattr("gem_voice.agy_call._cue_opus_frames", lambda: (b"frame1", b"frame2"))
+
+    trace = tmp_path / "transcript.jsonl"
+    trace.write_text("")
+    sent_audio = []
+    audio = SimpleNamespace(last_voice_at=0.0, clear_frames=lambda: None, send_opus=None, receive_opus=None)
+
+    async def send_opus(pkt: bytes) -> None:
+        sent_audio.append(pkt)
+        audio.last_voice_at = time.monotonic()
+
+    audio.send_opus = send_opus
+    live_active = False
+
+    async def tmux(*args, ignore_failure=False, data=None):
+        nonlocal live_active
+        if args[0] == "load-buffer":
+            text = data.decode()
+            if text.startswith("READ_VERBATIM:"):
+                with trace.open("a") as f:
+                    f.write(json.dumps({"type": "PLANNER_RESPONSE", "content": "Yes.", "status": "DONE"}) + "\n")
+            elif text == "/voice stop":
+                live_active = False
+            return ""
+        if args[:4] == ("send-keys", "-t", "voice", "-l") and args[4] == "/voice live":
+            live_active = True
+            return ""
+        if args[0] == "capture-pane":
+            return "● Live 00:02 · listening\n> " if live_active else "Stopped voice chat\n> "
+        return ""
+
+    call = NativeCall(audio, tmux, None, speak=True, trace=trace)
+    async with asyncio.timeout(2):
+        await call.read_aloud("Yes.")
+    assert sent_audio == [b"frame1", b"frame2"]
+    assert call._turns == 1
+
+
+@pytest.mark.asyncio
+async def test_warm_speak_rejects_modified_written_passage(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from gem_voice.agy_call import NativeCall
+
+    monkeypatch.setattr("gem_voice.agy_call._SEND_SETTLE_S", 0.0)
+    monkeypatch.setattr("gem_voice.agy_call._LIVE_POLL_S", 0.01)
+    monkeypatch.setattr("gem_voice.agy_call._OVERLAP_DELAY_S", 0.0)
+
+    trace = tmp_path / "transcript.jsonl"
+    trace.write_text("")
+    audio = SimpleNamespace(last_voice_at=0.0, clear_frames=lambda: None, send_opus=None, receive_opus=None)
+
+    async def tmux(*args, ignore_failure=False, data=None):
+        if args[0] == "load-buffer" and data.decode().startswith("READ_VERBATIM:"):
+            with trace.open("a") as f:
+                f.write(json.dumps({"type": "PLANNER_RESPONSE", "content": "Different text.", "status": "DONE"}) + "\n")
+        if args[0] == "capture-pane":
+            return "● Live 00:01 · listening\n> "
+        return ""
+
+    call = NativeCall(audio, tmux, None, speak=True, trace=trace)
+    with pytest.raises(RuntimeError, match="changed the passage"):
+        async with asyncio.timeout(2):
+            await call.read_aloud("Expected text.")
 
 
 def test_bundled_read_aloud_cue_is_compact_mono_16khz():
