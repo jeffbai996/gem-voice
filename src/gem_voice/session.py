@@ -7,6 +7,7 @@ import datetime
 import logging
 import time
 import uuid
+from collections.abc import Callable
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from typing import Protocol
@@ -35,6 +36,20 @@ _VOICE_OVERRIDE = (
 
 class SessionAlreadyActiveError(RuntimeError):
     pass
+
+
+def _flatten_exceptions(exc: BaseException) -> list[BaseException]:
+    if isinstance(exc, BaseExceptionGroup):
+        leaves: list[BaseException] = []
+        for sub in exc.exceptions:
+            leaves.extend(_flatten_exceptions(sub))
+        return leaves
+    return [exc]
+
+
+def _format_exception(exc: BaseException) -> str:
+    parts = [str(leaf).strip() or type(leaf).__name__ for leaf in _flatten_exceptions(exc)]
+    return "; ".join(parts)
 
 
 class _NativeCall(Protocol):
@@ -236,8 +251,9 @@ class Session:
                     transport.result()
                     raise RuntimeError("native voice transport closed")
         except Exception as exc:
-            log.warning("voice_transport_failed", extra={"error": str(exc), "session_id": state.id})
-            error = RuntimeError(str(exc) or "native voice transport failed")
+            detail = _format_exception(exc)
+            log.warning("voice_transport_failed", extra={"error": detail, "session_id": state.id})
+            error = RuntimeError(detail or "native voice transport failed")
             ended = SessionEvent(SessionEventType.SESSION_ENDED, {
                 "session_id": state.id, "reason": "transport_error",
             })
@@ -321,7 +337,10 @@ class Session:
             except BaseException as exc:
                 await stack.aclose()
                 if isinstance(exc, Exception) and swallow_error:
-                    log.warning("voice_speak_prewarm_failed", extra={"error": str(exc), "session_id": state.id})
+                    log.warning(
+                        "voice_speak_prewarm_failed",
+                        extra={"error": _format_exception(exc), "session_id": state.id},
+                    )
                     return None
                 raise
 
@@ -366,39 +385,86 @@ class Session:
             warm_stack, warm_call = opened
             return warm_call
 
-        async def speak_once(text: str, generation: int) -> None:
-            dispose = False
-            read_finished = False
-            try:
-                call = await acquire_warm()
-                if state.stopping or generation != state.generation:
-                    dispose = True
-                    return
-                state.connected = True
-                async with asyncio.TaskGroup() as tasks:
-                    receiver = tasks.create_task(self._receive_opus(state, call, generation))
-                    try:
-                        await call.read_aloud(text)
-                        read_finished = True
-                        state.say_closing = True
-                    finally:
-                        receiver.cancel()
-                if getattr(call, "needs_recycle", False):
-                    dispose = True
-            except BaseException:
-                if not read_finished:
-                    dispose = True
-                raise
-            finally:
-                state.say_closing = True
-                state.connected = False
-                if dispose:
-                    await close_warm()
+        async def speak_once(text: str, generation: int) -> bool:
+            for attempt in range(2):
+                if attempt > 0:
+                    if state.stopping or generation != state.generation:
+                        return True
+                    # Re-arm cancellation now that the failed warm session is closed.
+                    state.say_closing = False
 
+                dispose = False
+                read_finished = False
+                emitted_audio = False
+
+                def mark_audio() -> None:
+                    nonlocal emitted_audio
+                    emitted_audio = True
+
+                try:
+                    call = await acquire_warm()
+                    if state.stopping or generation != state.generation:
+                        dispose = True
+                        return True
+                    state.connected = True
+                    async with asyncio.TaskGroup() as tasks:
+                        receiver = tasks.create_task(
+                            self._receive_opus(state, call, generation, on_audio=mark_audio)
+                        )
+                        try:
+                            await call.read_aloud(text)
+                            read_finished = True
+                            state.say_closing = True
+                        finally:
+                            receiver.cancel()
+                    if getattr(call, "needs_recycle", False):
+                        dispose = True
+                    return True
+                except asyncio.CancelledError:
+                    if not read_finished:
+                        dispose = True
+                    raise
+                except BaseException as exc:
+                    if not read_finished:
+                        dispose = True
+                    if not isinstance(exc, Exception):
+                        raise
+                    detail = _format_exception(exc)
+                    can_retry = (
+                        attempt == 0
+                        and not emitted_audio
+                        and not state.stopping
+                        and generation == state.generation
+                    )
+                    log.warning(
+                        "voice_speak_turn_failed",
+                        extra={
+                            "error": detail,
+                            "attempt": attempt + 1,
+                            "will_retry": can_retry,
+                            "session_id": state.id,
+                        },
+                    )
+                    if not can_retry:
+                        if emitted_audio and not state.stopping and generation == state.generation:
+                            self._drain_events()
+                            self._events.put_nowait(
+                                SessionEvent(SessionEventType.AUDIO_FLUSH, session_id=state.id)
+                            )
+                        return False
+                finally:
+                    state.say_closing = True
+                    state.connected = False
+                    if dispose:
+                        await close_warm()
+            return False
+
+        should_prewarm = True
         try:
             while True:
                 if state.say_text is None:
-                    ensure_prewarm()
+                    if should_prewarm:
+                        ensure_prewarm()
                     await state.say_ready.wait()
                 state.say_ready.clear()
                 text = state.say_text
@@ -411,13 +477,14 @@ class Session:
                 state.say_task = task
                 state.say_closing = False
                 try:
-                    await asyncio.shield(task)
+                    should_prewarm = await asyncio.shield(task)
                 except asyncio.CancelledError:
                     if asyncio.current_task().cancelling():
                         if not state.say_closing and not task.done() and not task.cancelling():
                             task.cancel()
                         await asyncio.gather(task, return_exceptions=True)
                         raise
+                    should_prewarm = True
                 finally:
                     state.say_task = None
         finally:
@@ -452,11 +519,16 @@ class Session:
         while True:
             await call.send_opus(await state.opus_in.get())
 
-    async def _receive_opus(self, state: _ActiveSession, call: _NativeCall, generation: int) -> None:
+    async def _receive_opus(
+        self, state: _ActiveSession, call: _NativeCall, generation: int,
+        *, on_audio: Callable[[], None] | None = None,
+    ) -> None:
         while not state.stopping and generation == state.generation:
             frame = await call.receive_opus()
             if not frame:
                 continue
+            if on_audio is not None:
+                on_audio()
             if state.mode == "speak":
                 state.last_activity = time.monotonic()
             await self._events.put(SessionEvent(SessionEventType.AUDIO_OUT, {

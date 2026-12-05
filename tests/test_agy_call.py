@@ -291,3 +291,135 @@ def test_bundled_read_aloud_cue_is_compact_mono_16khz():
         assert wav.getframerate() == 16000
         duration = wav.getnframes() / wav.getframerate()
         assert 0.6 <= duration <= 1.6
+
+
+@pytest.mark.asyncio
+async def test_warm_speak_tolerates_transient_live_bar_flicker(tmp_path, monkeypatch):
+    import json
+    import time
+    from types import SimpleNamespace
+    from gem_voice.agy_call import NativeCall
+
+    monkeypatch.setattr("gem_voice.agy_call._SEND_SETTLE_S", 0.0)
+    monkeypatch.setattr("gem_voice.agy_call._LIVE_POLL_S", 0.01)
+    monkeypatch.setattr("gem_voice.agy_call._SPEAK_SILENCE_S", 0.02)
+    monkeypatch.setattr("gem_voice.agy_call._OVERLAP_DELAY_S", 0.0)
+    monkeypatch.setattr("gem_voice.agy_call._LIVE_DROP_GRACE_S", 0.5)
+
+    trace = tmp_path / "transcript.jsonl"
+    trace.write_text("")
+    audio = SimpleNamespace(last_voice_at=0.0, clear_frames=lambda: None, send_opus=None, receive_opus=None)
+    polls = 0
+    stopped = False
+
+    async def tmux(*args, ignore_failure=False, data=None):
+        nonlocal polls, stopped
+        if args[0] == "load-buffer":
+            text = data.decode()
+            if text.startswith("READ_VERBATIM:"):
+                with trace.open("a") as f:
+                    f.write(json.dumps({"type": "PLANNER_RESPONSE", "content": "Steady reply.", "status": "DONE"}) + "\n")
+            elif text == "/voice stop":
+                stopped = True
+            return ""
+        if args[0] == "capture-pane":
+            if stopped:
+                return "Stopped voice chat\n> "
+            polls += 1
+            if polls == 1:
+                return "● Live 00:00 · listening\n> "
+            if 2 <= polls <= 6:
+                # Five consecutive redraw frames without the Live indicator (would fail old live_misses >= 3).
+                return "Steady reply.\n> "
+            if polls == 7:
+                audio.last_voice_at = time.monotonic()
+            return "● Live 00:01 · listening\n> "
+        return ""
+
+    call = NativeCall(audio, tmux, None, speak=True, trace=trace)
+    async with asyncio.timeout(2):
+        await call.read_aloud("Steady reply.")
+    assert polls >= 7
+    assert call._turns == 1
+
+
+@pytest.mark.asyncio
+async def test_warm_speak_fails_when_live_bar_stays_gone_past_grace(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from gem_voice.agy_call import NativeCall
+
+    monkeypatch.setattr("gem_voice.agy_call._SEND_SETTLE_S", 0.0)
+    monkeypatch.setattr("gem_voice.agy_call._LIVE_POLL_S", 0.01)
+    monkeypatch.setattr("gem_voice.agy_call._OVERLAP_DELAY_S", 0.0)
+    monkeypatch.setattr("gem_voice.agy_call._LIVE_DROP_GRACE_S", 0.05)
+
+    trace = tmp_path / "transcript.jsonl"
+    trace.write_text("")
+    audio = SimpleNamespace(last_voice_at=0.0, clear_frames=lambda: None, send_opus=None, receive_opus=None)
+    polls = 0
+
+    async def tmux(*args, ignore_failure=False, data=None):
+        nonlocal polls
+        if args[0] == "load-buffer" and data.decode().startswith("READ_VERBATIM:"):
+            with trace.open("a") as f:
+                f.write(json.dumps({"type": "PLANNER_RESPONSE", "content": "Dropped reply.", "status": "DONE"}) + "\n")
+            return ""
+        if args[0] == "capture-pane":
+            polls += 1
+            return "● Live 00:00 · listening\n> " if polls == 1 else "Stopped voice chat\n> "
+        return ""
+
+    call = NativeCall(audio, tmux, None, speak=True, trace=trace)
+    with pytest.raises(RuntimeError, match="Antigravity voice ended"):
+        async with asyncio.timeout(2):
+            await call.read_aloud("Dropped reply.")
+
+
+@pytest.mark.asyncio
+async def test_warm_speak_does_not_drop_while_audio_is_actively_playing(tmp_path, monkeypatch):
+    import json
+    import time
+    from types import SimpleNamespace
+    from gem_voice.agy_call import NativeCall
+
+    monkeypatch.setattr("gem_voice.agy_call._SEND_SETTLE_S", 0.0)
+    monkeypatch.setattr("gem_voice.agy_call._LIVE_POLL_S", 0.01)
+    monkeypatch.setattr("gem_voice.agy_call._SPEAK_SILENCE_S", 0.04)
+    monkeypatch.setattr("gem_voice.agy_call._OVERLAP_DELAY_S", 0.0)
+    monkeypatch.setattr("gem_voice.agy_call._LIVE_DROP_GRACE_S", 0.03)
+
+    trace = tmp_path / "transcript.jsonl"
+    trace.write_text("")
+    audio = SimpleNamespace(last_voice_at=0.0, clear_frames=lambda: None, send_opus=None, receive_opus=None)
+    polls = 0
+    stopped = False
+
+    async def tmux(*args, ignore_failure=False, data=None):
+        nonlocal polls, stopped
+        if args[0] == "load-buffer":
+            text = data.decode()
+            if text.startswith("READ_VERBATIM:"):
+                with trace.open("a") as f:
+                    f.write(json.dumps({"type": "PLANNER_RESPONSE", "content": "Long spoken reply.", "status": "DONE"}) + "\n")
+            elif text == "/voice stop":
+                stopped = True
+            return ""
+        if args[0] == "capture-pane":
+            if stopped:
+                return "Stopped voice chat\n> "
+            polls += 1
+            if polls == 1:
+                return "● Live 00:00 · listening\n> "
+            if 2 <= polls <= 8:
+                # Audio keeps arriving while Live bar is missing past _LIVE_DROP_GRACE_S.
+                audio.last_voice_at = time.monotonic()
+                return "Long spoken reply.\n> "
+            return "● Live 00:02 · listening\n> "
+        return ""
+
+    call = NativeCall(audio, tmux, None, speak=True, trace=trace)
+    async with asyncio.timeout(2):
+        await call.read_aloud("Long spoken reply.")
+    assert polls >= 9
+    assert call._turns == 1

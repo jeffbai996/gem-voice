@@ -50,6 +50,7 @@ def native_transport(monkeypatch):
             self.read_cancelled = False
             self.speech_done = asyncio.Event()
             self.needs_recycle = False
+            self.read_error = None
 
         async def send_opus(self, packet):
             self.inbound.put_nowait(packet)
@@ -68,6 +69,8 @@ def native_transport(monkeypatch):
         async def read_aloud(self, text):
             self.spoken.put_nowait(text)
             await self.speech_done.wait()
+            if self.read_error is not None:
+                raise self.read_error
 
     transport = SimpleNamespace(
         calls=[], entering=asyncio.Queue(), allow_open=None, open_error=None,

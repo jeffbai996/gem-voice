@@ -31,6 +31,8 @@ MAX_WARM_SPEAK_TURNS = 10
 _SEND_SETTLE_S = 0.05
 _OVERLAP_DELAY_S = 0.08
 _LIVE_POLL_S = 0.1
+_LIVE_DROP_GRACE_S = 5.0
+_LIVE_START_TIMEOUT_S = 15.0
 _SPEAK_SILENCE_S = 1.8
 _AUTO_SPEAK_GRACE_S = 1.2
 
@@ -387,52 +389,60 @@ class NativeCall:
         await self._terminal("send-keys", "-t", "voice", "-l", "/voice live")
         await asyncio.sleep(_SEND_SETTLE_S)
         await self._terminal("send-keys", "-t", "voice", "Enter")
+        live_wait_started = time.monotonic()
 
         reply_text: str | None = None
         reply_seen_at: float | None = None
         live_started = False
         live_listening_at: float | None = None
-        live_misses = 0
+        live_missing_since: float | None = None
         fallback_sent = False
 
         async with asyncio.timeout(max(90, len(text) / 6 + 60)):
             while True:
                 await asyncio.sleep(_LIVE_POLL_S)
+                now = time.monotonic()
                 if reply_text is None:
                     candidate = _written_after_line(self._trace, start_lines)
                     if candidate is not None:
                         if " ".join(candidate.split()) != " ".join(text.split()):
                             raise RuntimeError("Antigravity changed the passage before read-aloud.")
                         reply_text = candidate
-                        reply_seen_at = time.monotonic()
+                        reply_seen_at = now
 
-                pane = await self._terminal("capture-pane", "-p", "-S", "-80", "-t", "voice")
+                pane = await self._terminal("capture-pane", "-p", "-t", "voice")
                 _check_voice_errors(pane)
-                has_live = bool(re.search(r"●\s*live\s+\d+:\d+", pane, re.I))
+                has_live = bool(re.search(r"\blive\s+\d+:\d+", pane, re.I))
+                last = self._audio.last_voice_at
+                speaking_recently = last > started and now - last < _SPEAK_SILENCE_S
                 if has_live:
                     live_started = True
-                    live_misses = 0
+                    live_missing_since = None
                 elif live_started:
-                    live_misses += 1
-                    if live_misses >= 3:
+                    # TUI redraws during reply streaming can briefly hide the Live
+                    # status bar; require sustained absence with no active audio.
+                    if speaking_recently:
+                        live_missing_since = None
+                    elif live_missing_since is None:
+                        live_missing_since = now
+                    elif now - live_missing_since >= _LIVE_DROP_GRACE_S:
                         raise RuntimeError("Antigravity voice ended.")
-                elif time.monotonic() - started >= 15:
+                elif now - live_wait_started >= _LIVE_START_TIMEOUT_S:
                     raise RuntimeError("Antigravity voice did not start.")
 
-                listening = bool(re.search(r"(?im)^\s*● Live \d+:\d+ · listening", pane))
+                listening = bool(re.search(r"(?im)^\s*(?:[●○◌•]\s*)?Live\s+\d+:\d+\s*·\s*listening\b", pane))
                 if listening and live_listening_at is None:
-                    live_listening_at = time.monotonic()
+                    live_listening_at = now
 
                 # Fallback safety net: if the echo finished before Live connected
                 # and Live did not auto-speak after reaching listening, send the cue.
                 if (not fallback_sent and reply_seen_at is not None and live_listening_at is not None
-                        and self._audio.last_voice_at <= started
-                        and time.monotonic() - max(reply_seen_at, live_listening_at) >= _AUTO_SPEAK_GRACE_S):
+                        and last <= started
+                        and now - max(reply_seen_at, live_listening_at) >= _AUTO_SPEAK_GRACE_S):
                     fallback_sent = True
                     await _play_cue(self.send_opus)
 
-                last = self._audio.last_voice_at
-                if last <= started or time.monotonic() - last < _SPEAK_SILENCE_S:
+                if last <= started or now - last < _SPEAK_SILENCE_S:
                     continue
                 if listening and reply_text is not None:
                     break

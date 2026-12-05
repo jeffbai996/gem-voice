@@ -297,3 +297,157 @@ async def test_speak_recovers_when_background_prewarm_fails(config, native_trans
     finally:
         await session.stop()
     assert fresh.closed.is_set()
+
+
+async def test_call_logs_unwrapped_sub_exception_from_taskgroup(config, native_transport, caplog):
+    import logging
+    session = Session(config)
+    await session.start(PERSONA, ModelConfig(), "alice", mode="call")
+    call = native_transport.calls[0]
+    with caplog.at_level(logging.WARNING, logger="gem_voice.session"):
+        call.outbound.put_nowait(RuntimeError("Antigravity voice ended."))
+        event = await asyncio.wait_for(session.events.get(), 1)
+    assert event.type == SessionEventType.SESSION_ENDED
+    assert event.data["reason"] == "transport_error"
+    warnings = [r for r in caplog.records if r.getMessage() == "voice_transport_failed"]
+    assert len(warnings) == 1
+    assert "Antigravity voice ended." in warnings[0].error
+    assert "TaskGroup" not in warnings[0].error
+
+
+async def test_speak_retries_once_on_transient_turn_failure_and_stays_in_vc(config, native_transport, caplog):
+    import logging
+    session = Session(config)
+    await session.start(PERSONA, ModelConfig(), "caller", mode="speak")
+    try:
+        first = await asyncio.wait_for(native_transport.entering.get(), 1)
+        first.read_error = RuntimeError("Antigravity voice ended.")
+        first.speech_done.set()
+
+        with caplog.at_level(logging.WARNING, logger="gem_voice.session"):
+            await session.say("retry me cleanly")
+            assert await asyncio.wait_for(first.spoken.get(), 1) == "retry me cleanly"
+            await asyncio.wait_for(first.closed.wait(), 1)
+
+            second = await asyncio.wait_for(native_transport.entering.get(), 1)
+            assert await asyncio.wait_for(second.spoken.get(), 1) == "retry me cleanly"
+            second.outbound.put_nowait(b"recovered audio")
+            event = await asyncio.wait_for(session.events.get(), 1)
+            assert event.type == SessionEventType.AUDIO_OUT
+            assert base64.b64decode(event.data["b64"]) == b"recovered audio"
+            second.speech_done.set()
+            await asyncio.sleep(0)
+
+        assert session.status().active_session is not None
+        assert session.events.empty()
+        warnings = [r for r in caplog.records if r.getMessage() == "voice_speak_turn_failed"]
+        assert len(warnings) == 1
+        assert warnings[0].error == "Antigravity voice ended."
+        assert warnings[0].will_retry is True
+        assert "TaskGroup" not in warnings[0].error
+    finally:
+        await session.stop()
+    assert all(call.closed.is_set() for call in native_transport.calls)
+
+
+async def test_speak_stays_in_vc_and_flushes_when_failure_happens_after_audio_started(config, native_transport):
+    session = Session(config)
+    await session.start(PERSONA, ModelConfig(), "caller", mode="speak")
+    try:
+        first = await asyncio.wait_for(native_transport.entering.get(), 1)
+        await session.say("half spoken")
+        assert await asyncio.wait_for(first.spoken.get(), 1) == "half spoken"
+        first.outbound.put_nowait(b"partial audio")
+        audio_ev = await asyncio.wait_for(session.events.get(), 1)
+        assert audio_ev.type == SessionEventType.AUDIO_OUT
+
+        first.read_error = RuntimeError("Antigravity voice ended.")
+        first.speech_done.set()
+        await asyncio.wait_for(first.closed.wait(), 1)
+
+        flush_ev = await asyncio.wait_for(session.events.get(), 1)
+        assert flush_ev.type == SessionEventType.AUDIO_FLUSH
+        assert session.status().active_session is not None
+        # Did not replay the half-spoken utterance or prewarm in a loop.
+        assert len(native_transport.calls) == 1
+
+        # Next utterance opens a fresh session and succeeds.
+        await session.say("next message")
+        second = await asyncio.wait_for(native_transport.entering.get(), 1)
+        assert await asyncio.wait_for(second.spoken.get(), 1) == "next message"
+        second.speech_done.set()
+    finally:
+        await session.stop()
+    assert all(call.closed.is_set() for call in native_transport.calls)
+
+
+async def test_speak_stays_in_vc_when_retry_also_fails(config, native_transport, caplog):
+    import logging
+    session = Session(config)
+    await session.start(PERSONA, ModelConfig(), "caller", mode="speak")
+    try:
+        first = await asyncio.wait_for(native_transport.entering.get(), 1)
+        first.read_error = RuntimeError("first glitch")
+        first.speech_done.set()
+
+        with caplog.at_level(logging.WARNING, logger="gem_voice.session"):
+            await session.say("cursed utterance")
+            assert await asyncio.wait_for(first.spoken.get(), 1) == "cursed utterance"
+            await asyncio.wait_for(first.closed.wait(), 1)
+
+            second = await asyncio.wait_for(native_transport.entering.get(), 1)
+            second.read_error = RuntimeError("second glitch")
+            second.speech_done.set()
+            assert await asyncio.wait_for(second.spoken.get(), 1) == "cursed utterance"
+            await asyncio.wait_for(second.closed.wait(), 1)
+
+        assert session.status().active_session is not None
+        assert session.events.empty()
+        warnings = [r for r in caplog.records if r.getMessage() == "voice_speak_turn_failed"]
+        assert [(w.error, w.attempt, w.will_retry) for w in warnings] == [
+            ("first glitch", 1, True),
+            ("second glitch", 2, False),
+        ]
+
+        # Session stays alive and handles the next utterance cleanly.
+        await session.say("fresh utterance")
+        third = await asyncio.wait_for(native_transport.entering.get(), 1)
+        assert await asyncio.wait_for(third.spoken.get(), 1) == "fresh utterance"
+        third.speech_done.set()
+    finally:
+        await session.stop()
+    assert all(call.closed.is_set() for call in native_transport.calls)
+
+
+async def test_speak_cancel_during_failure_cleanup_aborts_retry(config, native_transport):
+    session = Session(config)
+    await session.start(PERSONA, ModelConfig(), "caller", mode="speak")
+    try:
+        first = await asyncio.wait_for(native_transport.entering.get(), 1)
+        first.hold_close = asyncio.Event()
+        first.read_error = RuntimeError("transient glitch")
+
+        await session.say("will be cancelled")
+        assert await asyncio.wait_for(first.spoken.get(), 1) == "will be cancelled"
+        first.speech_done.set()
+        await asyncio.wait_for(first.closing.wait(), 1)
+
+        assert await session.cancel_say()
+        flush = await asyncio.wait_for(session.events.get(), 1)
+        assert flush.type == SessionEventType.AUDIO_FLUSH
+        first.hold_close.set()
+        await asyncio.wait_for(first.closed.wait(), 1)
+
+        # Next call opens for prewarm/next turn, NOT to replay the cancelled utterance.
+        second = await asyncio.wait_for(native_transport.entering.get(), 1)
+        await asyncio.sleep(0.02)
+        assert second.spoken.empty()
+        await session.say("replacement")
+        assert await asyncio.wait_for(second.spoken.get(), 1) == "replacement"
+        second.speech_done.set()
+    finally:
+        for call in native_transport.calls:
+            if call.hold_close:
+                call.hold_close.set()
+        await session.stop()
+    assert all(call.closed.is_set() for call in native_transport.calls)
