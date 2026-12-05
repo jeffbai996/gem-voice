@@ -17,7 +17,7 @@ Restart=on-failure
 RestartSec=5s
 MemoryHigh=1G
 MemoryMax=2G
-CPUQuota=100%
+CPUQuota=300%
 
 [Install]
 WantedBy=default.target

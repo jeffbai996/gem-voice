@@ -423,3 +423,57 @@ async def test_warm_speak_does_not_drop_while_audio_is_actively_playing(tmp_path
         await call.read_aloud("Long spoken reply.")
     assert polls >= 9
     assert call._turns == 1
+
+
+@pytest.mark.asyncio
+async def test_warm_speak_throttles_tmux_polling_during_active_audio(tmp_path, monkeypatch):
+    import json
+    import time
+    from types import SimpleNamespace
+    from gem_voice.agy_call import NativeCall
+
+    monkeypatch.setattr("gem_voice.agy_call._SEND_SETTLE_S", 0.0)
+    monkeypatch.setattr("gem_voice.agy_call._LIVE_POLL_S", 0.005)
+    monkeypatch.setattr("gem_voice.agy_call._LIVE_ACTIVE_POLL_S", 0.02)
+    monkeypatch.setattr("gem_voice.agy_call._SPEAK_SILENCE_S", 0.08)
+    monkeypatch.setattr("gem_voice.agy_call._OVERLAP_DELAY_S", 0.0)
+
+    sleeps: list[float] = []
+    real_sleep = asyncio.sleep
+
+    async def recording_sleep(delay: float) -> None:
+        sleeps.append(delay)
+        await real_sleep(delay)
+
+    monkeypatch.setattr("gem_voice.agy_call.asyncio.sleep", recording_sleep)
+
+    trace = tmp_path / "transcript.jsonl"
+    trace.write_text("")
+    audio = SimpleNamespace(last_voice_at=0.0, clear_frames=lambda: None, send_opus=None, receive_opus=None)
+    polls = 0
+    stopped = False
+
+    async def tmux(*args, ignore_failure=False, data=None):
+        nonlocal polls, stopped
+        if args[0] == "load-buffer":
+            text = data.decode()
+            if text.startswith("READ_VERBATIM:"):
+                with trace.open("a") as f:
+                    f.write(json.dumps({"type": "PLANNER_RESPONSE", "content": "Smooth reply.", "status": "DONE"}) + "\n")
+            elif text == "/voice stop":
+                stopped = True
+            return ""
+        if args[0] == "capture-pane":
+            if stopped:
+                return "Stopped voice chat\n> "
+            polls += 1
+            if polls <= 3:
+                audio.last_voice_at = time.monotonic()
+            return "● Live 00:01 · listening\n> "
+        return ""
+
+    call = NativeCall(audio, tmux, None, speak=True, trace=trace)
+    async with asyncio.timeout(2):
+        await call.read_aloud("Smooth reply.")
+    assert any(s >= 0.02 for s in sleeps), f"expected throttled active-speech poll in {sleeps}"
+    assert call._turns == 1

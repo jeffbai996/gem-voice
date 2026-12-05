@@ -15,8 +15,8 @@ from tempfile import TemporaryDirectory
 from gem_voice.audio import OpusDecoder, OpusEncoder
 
 _CAPTURE_PREBUFFER_FRAMES = 3
-_CAPTURE_TAIL_FRAMES = 25
-_FRAME_QUEUE_SIZE = 100
+_CAPTURE_TAIL_FRAMES = 40
+_FRAME_QUEUE_SIZE = 200
 
 
 @dataclass

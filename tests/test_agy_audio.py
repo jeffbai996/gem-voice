@@ -113,7 +113,7 @@ async def test_capture_flushes_prebuffer_and_bridges_short_pause():
     # First frames emitted must be the pre-buffered soft consonant attack frames before the first loud frame.
     assert captured[:_CAPTURE_PREBUFFER_FRAMES] == [soft] * _CAPTURE_PREBUFFER_FRAMES
     assert captured[_CAPTURE_PREBUFFER_FRAMES] == loud
-    # The 15-frame pause is shorter than _CAPTURE_TAIL_FRAMES (25), so all 15 silent frames + second loud frame stay intact.
-    assert _CAPTURE_TAIL_FRAMES >= 25
+    # The 15-frame pause is shorter than _CAPTURE_TAIL_FRAMES (40 = 800ms), so all 15 silent frames + second loud frame stay intact.
+    assert _CAPTURE_TAIL_FRAMES >= 40
     assert captured[_CAPTURE_PREBUFFER_FRAMES + 1 : _CAPTURE_PREBUFFER_FRAMES + 16] == [silent] * 15
     assert captured[_CAPTURE_PREBUFFER_FRAMES + 16] == loud

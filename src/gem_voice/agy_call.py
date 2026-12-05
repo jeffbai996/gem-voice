@@ -31,6 +31,7 @@ MAX_WARM_SPEAK_TURNS = 10
 _SEND_SETTLE_S = 0.05
 _OVERLAP_DELAY_S = 0.08
 _LIVE_POLL_S = 0.1
+_LIVE_ACTIVE_POLL_S = 0.4
 _LIVE_DROP_GRACE_S = 5.0
 _LIVE_START_TIMEOUT_S = 15.0
 _SPEAK_SILENCE_S = 1.8
@@ -398,9 +399,10 @@ class NativeCall:
         live_missing_since: float | None = None
         fallback_sent = False
 
+        poll_s = _LIVE_POLL_S
         async with asyncio.timeout(max(90, len(text) / 6 + 60)):
             while True:
-                await asyncio.sleep(_LIVE_POLL_S)
+                await asyncio.sleep(poll_s)
                 now = time.monotonic()
                 if reply_text is None:
                     candidate = _written_after_line(self._trace, start_lines)
@@ -443,7 +445,13 @@ class NativeCall:
                     await _play_cue(self.send_opus)
 
                 if last <= started or now - last < _SPEAK_SILENCE_S:
+                    if (reply_text is not None and live_started and last > started
+                            and now - last < _SPEAK_SILENCE_S * 0.5):
+                        poll_s = max(_LIVE_POLL_S, min(_LIVE_ACTIVE_POLL_S, _SPEAK_SILENCE_S * 0.25))
+                    else:
+                        poll_s = _LIVE_POLL_S
                     continue
+                poll_s = _LIVE_POLL_S
                 if listening and reply_text is not None:
                     break
 
