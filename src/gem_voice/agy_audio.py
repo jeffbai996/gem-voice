@@ -1,6 +1,7 @@
 """Per-call virtual microphone and speaker for interactive Antigravity voice."""
 
 import asyncio
+from collections import deque
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
@@ -13,6 +14,10 @@ from tempfile import TemporaryDirectory
 
 from gem_voice.audio import OpusDecoder, OpusEncoder
 
+_CAPTURE_PREBUFFER_FRAMES = 3
+_CAPTURE_TAIL_FRAMES = 25
+_FRAME_QUEUE_SIZE = 100
+
 
 @dataclass
 class AgyAudio:
@@ -21,11 +26,16 @@ class AgyAudio:
     audio_env: dict[str, str]
     _member: asyncio.StreamWriter
     _agent: asyncio.StreamReader
-    _frames: asyncio.Queue[bytes | None] = field(default_factory=lambda: asyncio.Queue(25))
+    _frames: asyncio.Queue[bytes | None] = field(default_factory=lambda: asyncio.Queue(_FRAME_QUEUE_SIZE))
     _ended: str = ""
     last_voice_at: float = 0.0
     _encoder: OpusEncoder = field(default_factory=OpusEncoder)
     _decoder: OpusDecoder = field(default_factory=OpusDecoder)
+
+    def _enqueue_frame(self, frame: bytes) -> None:
+        if self._frames.full():
+            self._frames.get_nowait()
+        self._frames.put_nowait(frame)
 
     async def send_opus(self, packet: bytes) -> None:
         if self._ended:
@@ -53,20 +63,24 @@ class AgyAudio:
 
     async def capture(self) -> None:
         tail = 0
+        prebuffer: deque[bytes] = deque(maxlen=_CAPTURE_PREBUFFER_FRAMES)
         try:
             while True:
                 frame = await self._agent.readexactly(2 * OpusEncoder.SAMPLES_PER_FRAME)
                 samples = np.frombuffer(frame, dtype="<i2")
                 if samples.max() > 32 or samples.min() < -32:
+                    if tail == 0 and prebuffer:
+                        for buffered in prebuffer:
+                            self._enqueue_frame(buffered)
+                        prebuffer.clear()
                     self.last_voice_at = time.monotonic()
-                    tail = 12
+                    tail = _CAPTURE_TAIL_FRAMES
                 elif tail:
                     tail -= 1
                 else:
+                    prebuffer.append(frame)
                     continue
-                if self._frames.full():
-                    self._frames.get_nowait()
-                self._frames.put_nowait(frame)
+                self._enqueue_frame(frame)
         except (asyncio.IncompleteReadError, OSError):
             self.end("The private voice speaker disconnected.")
 

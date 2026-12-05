@@ -10,7 +10,7 @@ import pytest
 from gem_voice.agy_audio import open_agy_audio
 from gem_voice.audio import OpusDecoder, OpusEncoder
 
-pytestmark = pytest.mark.skipif(
+_REQUIRES_PULSE = pytest.mark.skipif(
     not all(shutil.which(tool) for tool in ("pulseaudio", "pactl", "pacat")),
     reason="requires PulseAudio server and command-line clients",
 )
@@ -34,6 +34,7 @@ async def stop_client(process: asyncio.subprocess.Process) -> None:
     await process.communicate()
 
 
+@_REQUIRES_PULSE
 @pytest.mark.asyncio
 async def test_discord_and_cli_receive_only_the_other_speaker_and_cleanup_on_error():
     async with asyncio.timeout(15):
@@ -78,3 +79,41 @@ async def test_discord_and_cli_receive_only_the_other_speaker_and_cleanup_on_err
                     await asyncio.gather(sender, return_exceptions=True)
                 raise RuntimeError("simulated disconnect")
         assert not socket.parent.exists()
+
+
+@pytest.mark.asyncio
+async def test_capture_flushes_prebuffer_and_bridges_short_pause():
+    from gem_voice.agy_audio import AgyAudio, _CAPTURE_PREBUFFER_FRAMES, _CAPTURE_TAIL_FRAMES
+
+    reader = asyncio.StreamReader()
+    silent = np.zeros(OpusEncoder.SAMPLES_PER_FRAME, dtype="<i2").tobytes()
+    soft = np.full(OpusEncoder.SAMPLES_PER_FRAME, 20, dtype="<i2").tobytes()
+    loud = np.full(OpusEncoder.SAMPLES_PER_FRAME, 2000, dtype="<i2").tobytes()
+
+    # Feed silence, then soft consonant attack, then loud speech, then a 15-frame (300ms) pause, then loud again.
+    for _ in range(5):
+        reader.feed_data(silent)
+    for _ in range(_CAPTURE_PREBUFFER_FRAMES):
+        reader.feed_data(soft)
+    reader.feed_data(loud)
+    for _ in range(15):
+        reader.feed_data(silent)
+    reader.feed_data(loud)
+    reader.feed_eof()
+
+    audio = AgyAudio(audio_env={}, _member=None, _agent=reader)  # type: ignore[arg-type]
+    await audio.capture()
+
+    captured = []
+    while not audio._frames.empty():
+        item = audio._frames.get_nowait()
+        if item is not None:
+            captured.append(item)
+
+    # First frames emitted must be the pre-buffered soft consonant attack frames before the first loud frame.
+    assert captured[:_CAPTURE_PREBUFFER_FRAMES] == [soft] * _CAPTURE_PREBUFFER_FRAMES
+    assert captured[_CAPTURE_PREBUFFER_FRAMES] == loud
+    # The 15-frame pause is shorter than _CAPTURE_TAIL_FRAMES (25), so all 15 silent frames + second loud frame stay intact.
+    assert _CAPTURE_TAIL_FRAMES >= 25
+    assert captured[_CAPTURE_PREBUFFER_FRAMES + 1 : _CAPTURE_PREBUFFER_FRAMES + 16] == [silent] * 15
+    assert captured[_CAPTURE_PREBUFFER_FRAMES + 16] == loud
