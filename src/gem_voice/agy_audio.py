@@ -95,7 +95,10 @@ async def _stop(child: asyncio.subprocess.Process) -> None:
         await asyncio.wait_for(child.communicate(), timeout=2)
     except TimeoutError:
         if child.returncode is None:
-            child.kill()
+            try:
+                child.kill()
+            except ProcessLookupError:
+                pass
         await child.communicate()
 
 

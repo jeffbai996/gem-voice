@@ -43,7 +43,10 @@ async def voice_tool_server(
             raise web.HTTPUnauthorized()
         if request.headers.get("Origin"):
             raise web.HTTPForbidden()
-        msg = await request.json()
+        try:
+            msg = await request.json()
+        except (ValueError, UnicodeDecodeError):
+            raise web.HTTPBadRequest()
         if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
             raise web.HTTPBadRequest()
         method = msg.get("method")
