@@ -79,10 +79,10 @@ def native_transport(monkeypatch):
 
     @asynccontextmanager
     async def open_agy_call(workspace, *, persona, voice, duplex, mcp_config, passage=None, speak=False,
-                            model=None, effort=None):
+                            model=None, effort=None, accent=None):
         call = FakeCall(dict(
             workspace=workspace, persona=persona, voice=voice, duplex=duplex, mcp_config=mcp_config,
-            passage=passage, speak=speak, model=model, effort=effort,
+            passage=passage, speak=speak, model=model, effort=effort, accent=accent,
         ))
         transport.calls.append(call)
         transport.entering.put_nowait(call)

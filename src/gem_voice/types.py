@@ -44,12 +44,18 @@ class ModelConfig:
 
     voice: str | None = None
     interrupt: bool = True
+    accent: str | None = None
 
     def __post_init__(self) -> None:
         if self.voice is not None and (not isinstance(self.voice, str) or not self.voice.strip()):
             raise ValueError("voice must be a non-empty string")
         if not isinstance(self.interrupt, bool):
             raise ValueError("interrupt must be a boolean")
+        if self.accent is not None:
+            if not isinstance(self.accent, str) or not self.accent.strip():
+                raise ValueError("accent must be a non-empty string")
+            if len(self.accent.strip()) > 64:
+                raise ValueError("accent must be 64 characters or fewer")
 
 
 class SessionEventType(str, Enum):

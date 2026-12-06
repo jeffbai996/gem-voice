@@ -284,7 +284,7 @@ class Session:
             return
         if state.mode == "speak":
             state.ready.set_result(None)
-            await self._run_speak(state, prompt, model.voice)
+            await self._run_speak(state, prompt, model.voice, model.accent)
             return
 
         async with AsyncExitStack() as stack:
@@ -304,7 +304,7 @@ class Session:
 
                 call = await stack.enter_async_context(open_agy_call(
                     self._config.agy_voice_workspace, persona=prompt, voice=model.voice,
-                    duplex=model.interrupt, mcp_config=mcp_config,
+                    duplex=model.interrupt, mcp_config=mcp_config, accent=model.accent,
                 ))
                 if state.stopping:
                     return
@@ -321,7 +321,9 @@ class Session:
                 for _, future in state.tools.values():
                     future.cancel()
 
-    async def _run_speak(self, state: _ActiveSession, prompt: str, voice: str | None) -> None:
+    async def _run_speak(
+        self, state: _ActiveSession, prompt: str, voice: str | None, accent: str | None = None,
+    ) -> None:
         warm_stack: AsyncExitStack | None = None
         warm_call: _NativeCall | None = None
         warm_task: asyncio.Task[tuple[AsyncExitStack, _NativeCall] | None] | None = None
@@ -331,7 +333,7 @@ class Session:
             try:
                 call = await stack.enter_async_context(open_agy_call(
                     self._config.agy_voice_workspace, persona=prompt, voice=voice,
-                    duplex=False, mcp_config=None, speak=True,
+                    duplex=False, mcp_config=None, speak=True, accent=accent,
                 ))
                 return stack, call
             except BaseException as exc:

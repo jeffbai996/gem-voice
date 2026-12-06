@@ -477,3 +477,62 @@ async def test_warm_speak_throttles_tmux_polling_during_active_audio(tmp_path, m
         await call.read_aloud("Smooth reply.")
     assert any(s >= 0.02 for s in sleeps), f"expected throttled active-speech poll in {sleeps}"
     assert call._turns == 1
+
+
+async def test_warm_up_speak_and_call_include_accent_when_configured(tmp_path):
+    import json
+    from gem_voice.agy_call import _warm_up, _warm_up_speak
+    from gem_voice.types import ModelConfig
+
+    assert ModelConfig(accent="South African").accent == "South African"
+    with pytest.raises(ValueError, match="accent"):
+        ModelConfig(accent="   ")
+    with pytest.raises(ValueError, match="64"):
+        ModelConfig(accent="a" * 65)
+
+    sent_speak = []
+    trace_dir = tmp_path / "conv1" / ".system_generated" / "logs"
+    trace_dir.mkdir(parents=True)
+    trace_file = trace_dir / "transcript.jsonl"
+
+    async def fake_tmux_speak(*args, ignore_failure=False, data=None):
+        if args[0] == "load-buffer" and data is not None:
+            text = data.decode()
+            sent_speak.append(text)
+            import re
+            m = re.search(r"READY_[0-9a-f]+", text)
+            if m:
+                trace_file.write_text(
+                    json.dumps({"type": "USER_INPUT", "content": text}) + "\n"
+                    + json.dumps({"type": "PLANNER_RESPONSE", "content": m.group(0), "status": "DONE"}) + "\n"
+                )
+            return ""
+        if args[0] == "capture-pane":
+            return "Antigravity CLI\n> "
+        return ""
+
+    await _warm_up_speak(fake_tmux_speak, tmp_path, set(), accent="South African")
+    assert sent_speak
+    assert "natural, consistent South African accent" in sent_speak[0]
+
+    sent_call = []
+    marker_box = []
+
+    async def fake_tmux_call(*args, ignore_failure=False, data=None):
+        if args[0] == "load-buffer" and data is not None:
+            text = data.decode()
+            sent_call.append(text)
+            import re
+            m = re.search(r"READY_[0-9a-f]+", text)
+            if m:
+                marker_box.append(m.group(0))
+            return ""
+        if args[0] == "capture-pane":
+            if marker_box:
+                return f"Antigravity CLI\n{marker_box[0]}\n> "
+            return "Antigravity CLI\n> "
+        return ""
+
+    await _warm_up(fake_tmux_call, "Be helpful", accent="South African")
+    assert sent_call
+    assert "natural, consistent South African accent" in sent_call[0]
