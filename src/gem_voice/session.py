@@ -375,12 +375,15 @@ class Session:
             if warm_task is not None:
                 task = warm_task
                 try:
-                    opened = await task
+                    await task
                 finally:
                     if warm_task is task:
                         warm_task = None
-                if opened is not None:
-                    warm_stack, warm_call = opened
+                    if task.done() and not task.cancelled() and task.exception() is None:
+                        result = task.result()
+                        if result is not None and warm_stack is None:
+                            warm_stack, warm_call = result
+                if warm_call is not None:
                     return warm_call
             opened = await open_warm(swallow_error=False)
             assert opened is not None

@@ -5,14 +5,18 @@ from collections import deque
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
+import logging
 import os
 import time
 
+from discord.opus import OpusError
 import numpy as np
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from gem_voice.audio import OpusDecoder, OpusEncoder
+
+log = logging.getLogger(__name__)
 
 _CAPTURE_PREBUFFER_FRAMES = 3
 _CAPTURE_TAIL_FRAMES = 40
@@ -29,6 +33,7 @@ class AgyAudio:
     _frames: asyncio.Queue[bytes | None] = field(default_factory=lambda: asyncio.Queue(_FRAME_QUEUE_SIZE))
     _ended: str = ""
     last_voice_at: float = 0.0
+    _decode_errors: int = 0
     _encoder: OpusEncoder = field(default_factory=OpusEncoder)
     _decoder: OpusDecoder = field(default_factory=OpusDecoder)
 
@@ -40,7 +45,14 @@ class AgyAudio:
     async def send_opus(self, packet: bytes) -> None:
         if self._ended:
             raise RuntimeError(self._ended)
-        self._member.write(self._decoder.decode(packet))
+        try:
+            pcm = self._decoder.decode(packet)
+        except (OpusError, ValueError):
+            self._decode_errors += 1
+            if self._decode_errors == 1 or self._decode_errors % 100 == 0:
+                log.warning("opus_decode_error_drop", extra={"dropped_total": self._decode_errors})
+            return
+        self._member.write(pcm)
         await self._member.drain()
 
     async def receive_opus(self) -> bytes:

@@ -117,3 +117,32 @@ async def test_capture_flushes_prebuffer_and_bridges_short_pause():
     assert _CAPTURE_TAIL_FRAMES >= 40
     assert captured[_CAPTURE_PREBUFFER_FRAMES + 1 : _CAPTURE_PREBUFFER_FRAMES + 16] == [silent] * 15
     assert captured[_CAPTURE_PREBUFFER_FRAMES + 16] == loud
+
+
+@pytest.mark.asyncio
+async def test_send_opus_drops_malformed_packet_without_ending_call():
+    from gem_voice.agy_audio import AgyAudio
+
+    class FakeMemberWriter:
+        def __init__(self):
+            self.chunks: list[bytes] = []
+
+        def write(self, data: bytes) -> None:
+            self.chunks.append(data)
+
+        async def drain(self) -> None:
+            pass
+
+    writer = FakeMemberWriter()
+    audio = AgyAudio(audio_env={}, _member=writer, _agent=asyncio.StreamReader())  # type: ignore[arg-type]
+    encoder = OpusEncoder()
+    valid_packet = encoder.encode(tone(500))
+
+    # Truncated/corrupt UDP Opus packet must be dropped instead of crashing the call.
+    await audio.send_opus(b"\xff\xfe\xfd")
+    assert writer.chunks == []
+
+    # Subsequent valid packets continue flowing normally.
+    await audio.send_opus(valid_packet)
+    assert len(writer.chunks) == 1
+    assert len(writer.chunks[0]) == 2 * OpusEncoder.SAMPLES_PER_FRAME

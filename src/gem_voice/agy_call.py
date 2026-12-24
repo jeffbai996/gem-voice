@@ -109,7 +109,10 @@ async def _terminal(workspace: Path, env: dict[str, str], tools: bool, *,
                 stdout, _ = await process.communicate(data)
             finally:
                 if process.returncode is None:
-                    process.kill()
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        pass
                     await process.wait()
             if process.returncode and not ignore_failure:
                 raise RuntimeError("The Antigravity terminal closed.")
@@ -326,7 +329,7 @@ async def _start_voice(tmux: TerminalCommand, *, ready: bool = False,
             if require_active_status:
                 # Warm speak sessions keep prior "Started voice chat" lines in
                 # scrollback, so wait for the active Live status bar itself.
-                if re.search(r"●\s*live\s+\d+:\d+", pane):
+                if re.search(r"[●○◌•]\s*live\s+\d+:\d+", pane):
                     return
             elif "started voice chat" in pane or re.search(r"\blive\s+\d+:\d+", pane):
                 return
@@ -338,7 +341,7 @@ async def _stop_voice(tmux: TerminalCommand) -> None:
         await _send(tmux, "/voice stop")
         while True:
             pane = (await tmux("capture-pane", "-p", "-t", "voice")).lower()
-            if not re.search(r"●\s*live\s+\d+:\d+", pane) and re.search(r"^>\s", pane, re.MULTILINE):
+            if not re.search(r"\blive\s+\d+:\d+", pane) and re.search(r"^>\s", pane, re.MULTILINE):
                 return
             await asyncio.sleep(0.03)
 

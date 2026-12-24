@@ -451,3 +451,28 @@ async def test_speak_cancel_during_failure_cleanup_aborts_retry(config, native_t
                 call.hold_close.set()
         await session.stop()
     assert all(call.closed.is_set() for call in native_transport.calls)
+
+
+async def test_speak_cancel_right_as_prewarm_completes_closes_opened_call(config, native_transport):
+    native_transport.allow_open = asyncio.Event()
+    session = Session(config)
+    await session.start(PERSONA, ModelConfig(), "caller", mode="speak")
+    try:
+        first = await asyncio.wait_for(native_transport.entering.get(), 1)
+        await session.say("first")
+        # Let speak_once enter acquire_warm() and suspend awaiting warm_task.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+        # Complete prewarm so warm_task resolves with (stack, first) and schedules
+        # speak_once's wakeup, then cancel_say() before speak_once resumes.
+        native_transport.allow_open.set()
+        await asyncio.sleep(0)
+        assert await session.cancel_say()
+
+        # The already-opened warm call must be closed instead of leaked holding voice.lock.
+        await asyncio.wait_for(first.closed.wait(), 1)
+    finally:
+        native_transport.allow_open.set()
+        await session.stop()
+    assert all(call.closed.is_set() for call in native_transport.calls)

@@ -56,6 +56,8 @@ class ModelConfig:
                 raise ValueError("accent must be a non-empty string")
             if len(self.accent.strip()) > 64:
                 raise ValueError("accent must be 64 characters or fewer")
+            if any(ord(c) < 32 or ord(c) == 127 for c in self.accent):
+                raise ValueError("accent must not contain control characters")
 
 
 class SessionEventType(str, Enum):
