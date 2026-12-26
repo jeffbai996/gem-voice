@@ -52,3 +52,7 @@ def setup_logging(level: str = "INFO") -> None:
     h = logging.StreamHandler(stream=sys.stderr)
     h.setFormatter(_JsonFormatter())
     root.addHandler(h)
+
+    # Prevent HTTP client libraries from emitting INFO request URLs/tokens/queries.
+    for noisy in ("httpx", "httpcore"):
+        logging.getLogger(noisy).setLevel(max(numeric, logging.WARNING))

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from urllib.parse import quote
 
 import httpx
 
@@ -26,13 +25,18 @@ async def fetch_context(
     if not base_url:
         return []
 
-    url = f"{base_url}?q={quote(query)}&top_k={top_k}"
     try:
+        parsed = httpx.URL(base_url)
+        params = (
+            parsed.params.merge({"q": query, "top_k": top_k})
+            if parsed.query
+            else {"q": query, "top_k": top_k}
+        )
         async with asyncio.timeout(timeout_s):
             async with httpx.AsyncClient(timeout=timeout_s) as client:
-                resp = await client.get(url)
+                resp = await client.get(base_url, params=params)
     except (TimeoutError, httpx.HTTPError, httpx.InvalidURL) as e:
-        log.warning("memory_store_request_failed", extra={"error": str(e)})
+        log.warning("memory_store_request_failed", extra={"error": type(e).__name__})
         return []
 
     if resp.status_code != 200:
@@ -42,7 +46,7 @@ async def fetch_context(
     try:
         data = resp.json()
     except (ValueError, RecursionError) as e:
-        log.warning("memory_store_parse_failed", extra={"error": str(e)})
+        log.warning("memory_store_parse_failed", extra={"error": type(e).__name__})
         return []
     snippets = data.get("snippets") if isinstance(data, dict) else None
     return [str(s) for s in snippets[:top_k]] if isinstance(snippets, list) else []

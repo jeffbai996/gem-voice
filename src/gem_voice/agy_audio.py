@@ -34,6 +34,9 @@ class AgyAudio:
     _ended: str = ""
     last_voice_at: float = 0.0
     _decode_errors: int = 0
+    _tail: int = 0
+    _prebuffer: deque[bytes] = field(default_factory=lambda: deque(maxlen=_CAPTURE_PREBUFFER_FRAMES))
+    _capture_enabled: bool = True
     _encoder: OpusEncoder = field(default_factory=OpusEncoder)
     _decoder: OpusDecoder = field(default_factory=OpusDecoder)
 
@@ -63,9 +66,20 @@ class AgyAudio:
             raise RuntimeError(self._ended)
         return self._encoder.encode(frame)
 
+    def set_capture_enabled(self, enabled: bool) -> None:
+        self._capture_enabled = enabled
+        if not enabled:
+            self.clear_frames()
+
     def clear_frames(self) -> None:
+        self._tail = 0
+        self._prebuffer.clear()
+        ended_sentinel = False
         while not self._frames.empty():
-            self._frames.get_nowait()
+            if self._frames.get_nowait() is None:
+                ended_sentinel = True
+        if ended_sentinel:
+            self._frames.put_nowait(None)
 
     def end(self, reason: str) -> None:
         self._ended = reason
@@ -74,23 +88,27 @@ class AgyAudio:
         self._frames.put_nowait(None)
 
     async def capture(self) -> None:
-        tail = 0
-        prebuffer: deque[bytes] = deque(maxlen=_CAPTURE_PREBUFFER_FRAMES)
         try:
             while True:
                 frame = await self._agent.readexactly(2 * OpusEncoder.SAMPLES_PER_FRAME)
+                if not self._capture_enabled:
+                    # Keep draining pacat between warm turns so PulseAudio buffers
+                    # never back up, while discarding idle/residual frames.
+                    self._tail = 0
+                    self._prebuffer.clear()
+                    continue
                 samples = np.frombuffer(frame, dtype="<i2")
                 if samples.max() > 32 or samples.min() < -32:
-                    if tail == 0 and prebuffer:
-                        for buffered in prebuffer:
+                    if self._tail == 0 and self._prebuffer:
+                        for buffered in self._prebuffer:
                             self._enqueue_frame(buffered)
-                        prebuffer.clear()
+                        self._prebuffer.clear()
                     self.last_voice_at = time.monotonic()
-                    tail = _CAPTURE_TAIL_FRAMES
-                elif tail:
-                    tail -= 1
+                    self._tail = _CAPTURE_TAIL_FRAMES
+                elif self._tail:
+                    self._tail -= 1
                 else:
-                    prebuffer.append(frame)
+                    self._prebuffer.append(frame)
                     continue
                 self._enqueue_frame(frame)
         except (asyncio.IncompleteReadError, OSError):

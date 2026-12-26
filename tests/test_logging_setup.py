@@ -47,3 +47,24 @@ def test_invalid_level_falls_back_to_info(capsys):
     log.info("info-line")
     captured = capsys.readouterr()
     assert "info-line" in captured.err
+
+
+def test_setup_clamps_httpx_and_httpcore_loggers_to_warning(capsys):
+    for level in ("DEBUG", "INFO"):
+        setup_logging(level=level)
+        assert logging.getLogger("httpx").level == logging.WARNING
+        assert logging.getLogger("httpcore").level == logging.WARNING
+
+        logging.getLogger("httpx").info("HTTP Request: GET http://example.com/m?key=example_key_value&q=private")
+        logging.getLogger("httpcore").debug("send_request_headers.started key=example_key_value")
+        captured = capsys.readouterr()
+        assert "example_key_value" not in captured.err
+        assert captured.err == ""
+
+        logging.getLogger("httpx").warning("httpx-warn-visible")
+        captured = capsys.readouterr()
+        assert "httpx-warn-visible" in captured.err
+
+    setup_logging(level="ERROR")
+    assert logging.getLogger("httpx").level == logging.ERROR
+    assert logging.getLogger("httpcore").level == logging.ERROR

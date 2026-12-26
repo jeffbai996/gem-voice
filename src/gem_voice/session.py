@@ -146,6 +146,7 @@ class Session:
         if error is not None:
             raise error
         if state.stopping:
+            await self._stop(state)
             raise RuntimeError("voice session ended during join")
         return state.id
 
@@ -412,6 +413,9 @@ class Session:
                         dispose = True
                         return True
                     state.connected = True
+                    clear_frames = getattr(call, "clear_frames", None)
+                    if callable(clear_frames):
+                        clear_frames()
                     async with asyncio.TaskGroup() as tasks:
                         receiver = tasks.create_task(
                             self._receive_opus(state, call, generation, on_audio=mark_audio)

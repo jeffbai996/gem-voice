@@ -146,3 +146,66 @@ async def test_send_opus_drops_malformed_packet_without_ending_call():
     await audio.send_opus(valid_packet)
     assert len(writer.chunks) == 1
     assert len(writer.chunks[0]) == 2 * OpusEncoder.SAMPLES_PER_FRAME
+
+
+@pytest.mark.asyncio
+async def test_clear_frames_and_capture_gating_prevent_warm_turn_audio_bleed():
+    from gem_voice.agy_audio import AgyAudio, _CAPTURE_PREBUFFER_FRAMES
+
+    reader = asyncio.StreamReader()
+    turn1_loud = np.full(OpusEncoder.SAMPLES_PER_FRAME, 2500, dtype="<i2").tobytes()
+    turn1_soft = np.full(OpusEncoder.SAMPLES_PER_FRAME, 15, dtype="<i2").tobytes()
+    turn1_tail_silence = np.zeros(OpusEncoder.SAMPLES_PER_FRAME, dtype="<i2").tobytes()
+    turn2_loud = np.full(OpusEncoder.SAMPLES_PER_FRAME, 3100, dtype="<i2").tobytes()
+
+    audio = AgyAudio(audio_env={}, _member=None, _agent=reader)  # type: ignore[arg-type]
+    task = asyncio.create_task(audio.capture())
+    try:
+        # Turn 1 produces loud speech (arming _tail > 0) and a frame in _frames.
+        reader.feed_data(turn1_loud)
+        await asyncio.sleep(0.01)
+        assert audio._tail > 0
+        assert audio.last_voice_at > 0
+        turn1_voice_at = audio.last_voice_at
+
+        # Gate capture off between warm turns: resets _tail, _prebuffer, and _frames.
+        audio.set_capture_enabled(False)
+        assert audio._tail == 0
+        assert len(audio._prebuffer) == 0
+        assert audio._frames.empty()
+
+        # Residual Turn 1 audio and tail frames arriving while gated off must be
+        # drained without entering _frames or advancing last_voice_at.
+        for _ in range(_CAPTURE_PREBUFFER_FRAMES):
+            reader.feed_data(turn1_soft)
+        reader.feed_data(turn1_loud)
+        reader.feed_data(turn1_tail_silence)
+        await asyncio.sleep(0.01)
+        assert audio._frames.empty()
+        assert audio._tail == 0
+        assert len(audio._prebuffer) == 0
+        assert audio.last_voice_at == turn1_voice_at
+
+        # Re-enable capture for Turn 2: only Turn 2 audio enters _frames.
+        audio.set_capture_enabled(True)
+        reader.feed_data(turn2_loud)
+        await asyncio.sleep(0.01)
+        captured = []
+        while not audio._frames.empty():
+            item = audio._frames.get_nowait()
+            if item is not None:
+                captured.append(item)
+        assert captured == [turn2_loud]
+        assert audio.last_voice_at > turn1_voice_at
+
+        # Direct clear_frames() also resets _tail and _prebuffer and preserves end sentinel.
+        audio._prebuffer.append(turn1_soft)
+        assert audio._tail > 0
+        audio.end("disconnected")
+        audio.clear_frames()
+        assert audio._tail == 0
+        assert len(audio._prebuffer) == 0
+        assert audio._frames.get_nowait() is None
+    finally:
+        reader.feed_eof()
+        await task

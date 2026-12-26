@@ -476,3 +476,80 @@ async def test_speak_cancel_right_as_prewarm_completes_closes_opened_call(config
         native_transport.allow_open.set()
         await session.stop()
     assert all(call.closed.is_set() for call in native_transport.calls)
+
+
+async def test_warm_speak_reuse_clears_stale_frames_before_next_turn_receiver(config, native_transport):
+    session = Session(config)
+    await session.start(PERSONA, ModelConfig(), "caller", mode="speak")
+    try:
+        warm = await asyncio.wait_for(native_transport.entering.get(), 1)
+        cleared = 0
+
+        def clear_frames() -> None:
+            nonlocal cleared
+            cleared += 1
+            while not warm.outbound.empty():
+                warm.outbound.get_nowait()
+
+        warm.clear_frames = clear_frames
+        warm.speech_done.set()
+
+        # Turn 1 completes cleanly.
+        await session.say("turn one")
+        assert await asyncio.wait_for(warm.spoken.get(), 1) == "turn one"
+        while session._active is not None and session._active.say_task is not None:
+            await asyncio.sleep(0)
+
+        # Simulate stale Turn 1 audio sitting in the buffer before Turn 2 begins.
+        warm.outbound.put_nowait(b"stale turn1 audio")
+        warm.speech_done.clear()
+
+        await session.say("turn two")
+        assert await asyncio.wait_for(warm.spoken.get(), 1) == "turn two"
+        assert len(native_transport.calls) == 1
+        assert cleared == 2
+        # Only Turn 2 audio should reach Discord events; stale Turn 1 audio was cleared.
+        warm.outbound.put_nowait(b"fresh turn2 audio")
+        ev = await asyncio.wait_for(session.events.get(), 1)
+        assert ev.type == SessionEventType.AUDIO_OUT
+        assert base64.b64decode(ev.data["b64"]) == b"fresh turn2 audio"
+        warm.speech_done.set()
+    finally:
+        await session.stop()
+    assert warm.closed.is_set()
+
+
+async def test_start_awaits_teardown_when_stopping_flips_during_ready_wakeup(config, native_transport):
+    native_transport.allow_open = asyncio.Event()
+    session = Session(config)
+    join_task = asyncio.create_task(session.start(PERSONA, ModelConfig(), "alice", TOOLS, mode="call"))
+    call = await asyncio.wait_for(native_transport.entering.get(), 1)
+    call.hold_close = asyncio.Event()
+
+    # Flip state.stopping immediately when state.ready resolves (before start() resumes),
+    # while transport teardown is still in flight holding the call/lock open.
+    state = session._active
+    assert state is not None
+    state.ready.add_done_callback(lambda _: (setattr(state, "stopping", True), state.stop_requested.set()))
+    native_transport.allow_open.set()
+
+    await asyncio.wait_for(call.closing.wait(), 1)
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    # start() must NOT return join failure before teardown completes.
+    assert not join_task.done()
+
+    call.hold_close.set()
+    with pytest.raises(RuntimeError, match="voice session ended during join"):
+        await asyncio.wait_for(join_task, 1)
+
+    assert call.closed.is_set()
+    assert native_transport.tool_servers[0].closed.is_set()
+    assert session._active is None
+    assert session.status().active_session is None
+    assert session.events.empty()
+
+    # A subsequent join must succeed immediately with clean state.
+    await session.start(PERSONA, ModelConfig(), "bob", mode="call")
+    assert session.owner_user_id == "bob"
+    await session.stop()
