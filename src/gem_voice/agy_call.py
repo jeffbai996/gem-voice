@@ -25,7 +25,7 @@ from gem_voice.audio import OpusEncoder, resample_pcm16
 
 SPEAKERS = ("Fola", "Arlo", "Cleo", "Finn", "Gero", "Lora", "Neno", "Olin", "Tari")
 SPEAK_MODE = "accept-edits"
-SPEAK_MODEL = "gemini-4-hydrogen-low"
+SPEAK_MODEL = "gemini-helium-low"
 SPEAK_EFFORT = "low"
 MAX_WARM_SPEAK_TURNS = 10
 

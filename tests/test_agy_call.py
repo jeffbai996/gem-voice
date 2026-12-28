@@ -117,6 +117,7 @@ def test_current_live_section_slices_after_latest_voice_start():
 
 def test_speak_cli_args_pin_fast_model_while_call_keeps_default(tmp_path):
     from gem_voice.agy_call import SPEAK_EFFORT, SPEAK_MODE, SPEAK_MODEL, _cli_args
+    assert SPEAK_MODEL == "gemini-helium-low"
     call_args = _cli_args(tmp_path, {"permissions": {}}, model=None, effort=None)
     assert call_args[call_args.index("--mode") + 1] == "plan"
     assert "--model" not in call_args
